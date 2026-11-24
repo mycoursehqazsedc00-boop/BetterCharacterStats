@@ -6,9 +6,109 @@ BCSConfig = BCSConfig or {}
 local L, IndexLeft, IndexRight
 L = BCS.L
 
+-- Lightweight callback bus for downstream addons (BetterCharacterPanel, VanillaRatingBuster)
+BCS._callbacks = BCS._callbacks or {}
+
+function BCS:RegisterCallback(eventName, fn)
+	if not eventName or type(fn) ~= "function" then
+		return
+	end
+	local list = BCS._callbacks[eventName]
+	if not list then
+		list = {}
+		BCS._callbacks[eventName] = list
+	end
+	for i = 1, getn(list) do
+		if list[i] == fn then
+			return
+		end
+	end
+	tinsert(list, fn)
+end
+
+function BCS:FireCallback(eventName)
+	local list = BCS._callbacks[eventName]
+	if not list then
+		return
+	end
+	for i = 1, getn(list) do
+		pcall(list[i], eventName)
+	end
+end
+
+-- Returns live cap status vs Level 63 Boss for downstream consumers (e.g. VanillaRatingBuster Cap-Aware mode)
+function BCS:GetStatCapStatus()
+	if BCS.needScanGear or BCS.needScanTalents or BCS.needScanAuras or BCS.needScanSkills then
+		BCS:RunScans()
+		BCS.needScanGear = false
+		BCS.needScanTalents = false
+		BCS.needScanAuras = false
+		BCS.needScanSkills = false
+	end
+
+	local mhSkill = BCS.GetMHWeaponSkill and BCS:GetMHWeaponSkill() or 300
+	local rangedSkill = BCS.GetRangedWeaponSkill and BCS:GetRangedWeaponSkill() or 300
+	local meleeHitCap = (mhSkill >= 305) and 6 or 9
+	local rangedHitCap = (rangedSkill >= 305) and 6 or 9
+	local spellHitCap = 16
+	local defenseCap = (UnitLevel("player") * 5) + 140 -- 440 at level 60 vs lvl 63 boss
+
+	local meleeHit = BCS.GetHitRating and BCS:GetHitRating() or 0
+	local rangedHit = BCS.GetRangedHitRating and BCS:GetRangedHitRating() or 0
+	local spellHit = BCS.GetSpellHitRating and BCS:GetSpellHitRating() or 0
+	local defBase, defMod = UnitDefense("player")
+	local defense = (defBase or 0) + (defMod or 0)
+
+	return {
+		meleeHit = meleeHit,
+		meleeHitCap = meleeHitCap,
+		meleeHitCapped = (meleeHit >= meleeHitCap),
+		rangedHit = rangedHit,
+		rangedHitCap = rangedHitCap,
+		rangedHitCapped = (rangedHit >= rangedHitCap),
+		spellHit = spellHit,
+		spellHitCap = spellHitCap,
+		spellHitCapped = (spellHit >= spellHitCap),
+		defense = defense,
+		defenseCap = defenseCap,
+		defenseCapped = (defense >= defenseCap),
+	}
+end
+
 -- Inventory debounce: coalesces rapid equipment changes into a single scan
 local inventoryDebounceTimer = 0
 local inventoryDebouncePending = false
+
+local function IsPlayerUnit(unit)
+	if unit == "player" then
+		return true
+	end
+	if unit == nil then
+		return false
+	end
+	local ok, isPlayer = pcall(UnitIsUnit, "player", unit)
+	return ok and isPlayer
+end
+
+local function BCS_DebounceOnUpdate()
+	if not inventoryDebouncePending then
+		BCSFrame:SetScript("OnUpdate", nil)
+		return
+	end
+	inventoryDebounceTimer = inventoryDebounceTimer - arg1
+	if inventoryDebounceTimer <= 0 then
+		inventoryDebouncePending = false
+		BCSFrame:SetScript("OnUpdate", nil)
+		BCS.needScanGear = true
+		BCS.needScanSkills = true
+		if PaperDollFrame:IsVisible() then
+			BCS:UpdateStats()
+		else
+			BCS.needUpdate = true
+			BCS:FireCallback("GEAR_UPDATED")
+		end
+	end
+end
 
 -- Tree of Life aura bonus from other players, your own is calculated in GetHealingPower()
 local aura = .0
@@ -47,18 +147,18 @@ function BCS:DebugTrace(start, limit)
 	BCS:Print("limit: " .. limit)
 
 	for i = start, length, 1 do
-		BCS:Print("[" .. i .. "] Event: " .. BCS.DebugStack[i].E)
+		BCS:Print("[" .. i .. "] Event: " .. tostring(BCS.DebugStack[i].E))
 		BCS:Print(format(
 				"[%d] `- Arguments: %s, %s, %s, %s, %s",
 				i,
-				BCS.DebugStack[i].arg1,
-				BCS.DebugStack[i].arg2,
-				BCS.DebugStack[i].arg3,
-				BCS.DebugStack[i].arg4,
-				BCS.DebugStack[i].arg5
+				tostring(BCS.DebugStack[i].arg1),
+				tostring(BCS.DebugStack[i].arg2),
+				tostring(BCS.DebugStack[i].arg3),
+				tostring(BCS.DebugStack[i].arg4),
+				tostring(BCS.DebugStack[i].arg5)
 		))
 		if i >= limit then
-			i = length
+			break
 		end
 	end
 end
@@ -78,6 +178,7 @@ function BCS:OnLoad()
 	PaperDollFrame:UnregisterEvent("UNIT_ATTACK_POWER")
 	PaperDollFrame:UnregisterEvent("UNIT_RANGED_ATTACK_POWER")
 	BCSFrame:RegisterEvent("ADDON_LOADED")
+	BCSFrame:RegisterEvent("PLAYER_LOGIN")
 	BCSFrame:RegisterEvent("UNIT_INVENTORY_CHANGED") -- fires when equipment changes
 	BCSFrame:RegisterEvent("CHARACTER_POINTS_CHANGED") -- fires when learning talent
 	BCSFrame:RegisterEvent("PLAYER_AURAS_CHANGED") -- buffs/warrior stances
@@ -85,22 +186,6 @@ function BCS:OnLoad()
 	BCSFrame:RegisterEvent("CHAT_MSG_ADDON") -- needed to recieve aura bonuses from other people
 	BCS.needUpdate = false
 
-	-- OnUpdate for inventory debounce timer
-	BCSFrame:SetScript("OnUpdate", function()
-		if inventoryDebouncePending then
-			inventoryDebounceTimer = inventoryDebounceTimer - arg1
-			if inventoryDebounceTimer <= 0 then
-				inventoryDebouncePending = false
-				BCS.needScanGear = true
-				BCS.needScanSkills = true
-				if PaperDollFrame:IsVisible() then
-					BCS:UpdateStats()
-				else
-					BCS.needUpdate = true
-				end
-			end
-		end
-	end)
 	-- there is less space for player character model with this addon, shorten it slightly
 	CharacterModelFrame:SetHeight(CharacterModelFrame:GetHeight() - 19)
 end
@@ -122,8 +207,8 @@ function BCS:OnEvent()
 		if (GetNumPartyMembers() + GetNumRaidMembers()) == 0 then
 			return
 		end
-		local _, _, type, name, amount = strfind(arg2 or "", "(%u+),(%a+),?(%d*)")
-		if name ~= playerName then
+		local _, _, msgType, name, amount = strfind(arg2 or "", "(%u+),([^,]+),?(%d*)")
+		if name and name ~= playerName then
 			amount = tonumber(amount)
 			if amount then
 				--BCS:Print("got tree response amount="..amount)
@@ -137,7 +222,8 @@ function BCS:OnEvent()
 					end
 				end
 			elseif playerClass == "DRUID" then
-				BCS.needScanAuras = true
+				BCS:ScanAllAuras()
+				BCS.needScanAuras = false
 				local _, treebonus = BCS:GetHealingPower()
 				if treebonus then
 					SendAddonMessage("bcs", "TREE"..","..playerName..","..treebonus, "PARTY")
@@ -146,11 +232,12 @@ function BCS:OnEvent()
 			end
 		end
 	elseif event == "PLAYER_AURAS_CHANGED" then
-		BCS.needScanAuras = true
+		BCS:ScanAllAuras()
+		BCS.needScanAuras = false
 		local hasTreeAura = BCS:GetPlayerAura(L["Tree of Life Aura"])
 		if not hasTreeAura then
 			aura = 0
-		else
+		elseif (GetNumPartyMembers() + GetNumRaidMembers()) > 0 then
 			SendAddonMessage("bcs", "TREE"..","..playerName, "PARTY")
 			--BCS:Print("sent tree request")
 		end
@@ -173,10 +260,22 @@ function BCS:OnEvent()
 		else
 			BCS.needUpdate = true
 		end
-	elseif event == "UNIT_INVENTORY_CHANGED" and arg1 == "player" then
+	elseif event == "PLAYER_LOGIN" then
+		if type(GetNampowerVersion) == "function" then
+			BCSFrame:UnregisterEvent("UNIT_INVENTORY_CHANGED")
+			BCSFrame:RegisterEvent("UNIT_INVENTORY_CHANGED_GUID")
+		end
+	elseif event == "UNIT_INVENTORY_CHANGED_GUID" then
+		if arg2 then
+			inventoryDebounceTimer = 0.2
+			inventoryDebouncePending = true
+			BCSFrame:SetScript("OnUpdate", BCS_DebounceOnUpdate)
+		end
+	elseif event == "UNIT_INVENTORY_CHANGED" and IsPlayerUnit(arg1) then
 		-- Debounce: wait 200ms after last change before scanning
 		inventoryDebounceTimer = 0.2
 		inventoryDebouncePending = true
+		BCSFrame:SetScript("OnUpdate", BCS_DebounceOnUpdate)
 	elseif event == "ADDON_LOADED" and arg1 == "BetterCharacterStats" then
 		BCSFrame:UnregisterEvent("ADDON_LOADED")
 
@@ -198,8 +297,10 @@ function BCS:OnShow()
 	-- Clear pending debounce and update immediately when panel opens
 	if inventoryDebouncePending then
 		inventoryDebouncePending = false
+		BCSFrame:SetScript("OnUpdate", nil)
 		BCS.needScanGear = true
 		BCS.needScanSkills = true
+		BCS.needUpdate = true
 	end
 	if BCS.needUpdate then
 		BCS.needUpdate = false
@@ -218,6 +319,8 @@ function BCS:UpdateStats()
 		beginTime = debugprofilestop()
 	end
 
+	local scannedGear = BCS.needScanGear
+
 	-- Run unified scans ONCE before updating stats
 	BCS:RunScans()
 
@@ -227,6 +330,11 @@ function BCS:UpdateStats()
 	BCS.needScanTalents = false
 	BCS.needScanAuras = false
 	BCS.needScanSkills = false
+
+	if scannedGear then
+		BCS:FireCallback("GEAR_UPDATED")
+	end
+	BCS:FireCallback("STATS_UPDATED")
 
 	if BCS.Debug then
 		local timeUsed = debugprofilestop() - beginTime
@@ -715,7 +823,7 @@ function BCS:SetSpellPower(statFrame, school)
 
 		label:SetText(L.SPELL_POWER_COLON)
 		if secondaryPower > 0 then
-			text:SetText(GREEN_FONT_COLOR_CODE..total + secondaryPower)
+			text:SetText(GREEN_FONT_COLOR_CODE .. (total + secondaryPower) .. FONT_COLOR_CODE_CLOSE)
 		else
 			text:SetText(total + secondaryPower)
 		end
@@ -927,6 +1035,8 @@ function BCS:SetBossCritCap(statFrame)
 		text:SetText(format("%.1f%%", BCS:GetCritCap(BCS:GetMHWeaponSkill())))
 	end
 
+	statFrame.tooltip = L.MELEE_CRIT_CAP_VS_BOSS_TOOLTIP
+	statFrame.tooltipSubtext = L.MELEE_CRIT_CAP_VS_BOSS_TOOLTIP_SUB
 	AddTooltip(statFrame)
 end
 
@@ -1015,7 +1125,7 @@ function BCS:SetSpellCritChance(statFrame)
 			end
 
 		elseif playerClass == "WARLOCK" then
-			if spell3 > 0 and spell3 ~= spell1 then
+			if spell3 > 0 then
 				GameTooltip:AddLine(format(L.CRIT_FIRE, total1 + spell3))
 				if spell2 > 0 and (total2 + spell3) ~= total3 then
 					GameTooltip:AddLine(format(L.CRIT_SEARING, total2 + spell3))
@@ -1191,9 +1301,6 @@ function BCS:SetSpellHaste(statFrame)
 
 	label:SetText(L.HASTE_COLON)
 	local haste, spellOnly = BCS:GetHaste()
-	text:SetText(format("%d%%", haste + spellOnly))
-
-	local haste, spellOnly = BCS:GetHaste()
 	local total = haste + spellOnly
 	text:SetText(format("%d%%", total))
 
@@ -1255,7 +1362,10 @@ function BCS:SetTotalAvoidance(statFrame, leveldiff)
 	-- apply skill modifier
 	local base, mod = UnitDefense("player")
 	local skillDiff = base + mod - (UnitLevel("player") * 5)
-	local missChance = 5 + (skillDiff * 0.04)
+	local missChance = 5 + (skillDiff * 0.04) - ((5 * leveldiff) * 0.04)
+	if missChance < 0 then
+		missChance = 0
+	end
 
 	local block = BCS:GetEffectiveBlockChance(leveldiff)
 	local parry = BCS:GetEffectiveParryChance(leveldiff)
@@ -1363,7 +1473,9 @@ function BCS:UpdatePaperdollStats(prefix, index)
 	for i = 1, 6 do
 		local frame = _G[prefix .. i]
 		frame:SetScript("OnEnter", nil)
+		frame:SetScript("OnUpdate", nil)
 		frame.tooltip = nil
+		frame.tooltipSubtext = nil
 		frame.tooltipExtra = nil
 	end
 

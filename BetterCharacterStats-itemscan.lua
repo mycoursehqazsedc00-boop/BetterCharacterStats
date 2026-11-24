@@ -37,8 +37,8 @@ BCSITEMSCAN_PREFIX_SET = "Set: ";
 
 -- passive bonus patterns. checked against lines which start with above prefixes
 BCSITEMSCAN_PATTERNS_PASSIVE = {
-	{ pattern = "+(%d+) ranged Attack Power%.", effect = "RANGEDATTACKPOWER" },
-	{ pattern = "+(%d+) Attack Power in Cat, Bear, Dire Bear, and Moonkin forms only%.", effect = "FERALATTACKPOWER" },
+	{ pattern = "%+(%d+) ranged Attack Power%.", effect = "RANGEDATTACKPOWER" },
+	{ pattern = "%+(%d+) Attack Power in Cat, Bear, Dire Bear, and Moonkin forms only%.", effect = "FERALATTACKPOWER" },
 	{ pattern = "Increases your attack and casting speed by (%d+)%%%.", effect = "HASTE" },
 	{ pattern = "Increases your chance to block attacks with a shield by (%d+)%%%.", effect = "BLOCK" },
 	{ pattern = "Increases your chance to dodge an attack by (%d+)%%%.", effect = "DODGE" },
@@ -57,7 +57,7 @@ BCSITEMSCAN_PATTERNS_PASSIVE = {
 	{ pattern = "Increases healing done by spells and effects by up to (%d+)%.", effect = "HEAL" },
 	{ pattern = "Increases damage and healing done by magical spells and effects by up to (%d+)%.", effect = {"HEAL", "DMG"} },
 	{ pattern = "Increases damage done to Undead by magical spells and effects by up to (%d+)", effect = "DMGUNDEAD" },
-	{ pattern = "+(%d+) Attack Power when fighting Undead.", effect = "ATTACKPOWERUNDEAD" },
+	{ pattern = "%+(%d+) Attack Power when fighting Undead.", effect = "ATTACKPOWERUNDEAD" },
 	{ pattern = "Restores (%d+) health per 5 sec%.", effect = "HEALTHREG" },
 	{ pattern = "Restores (%d+) health every 5 sec%.", effect = "HEALTHREG" },
 	{ pattern = "Restores (%d+) mana per 5 sec%.", effect = "MANAREG" },
@@ -185,13 +185,14 @@ function BCSItemScan:AddValue(effect, value)
 	local i, e;
 
 	if (type(effect) == "string") then
+		value = tonumber(value) or value;
 		if (BCSItemScan.temp.bonuses[effect]) then
 			BCSItemScan.temp.bonuses[effect] = BCSItemScan.temp.bonuses[effect] + value;
 		else
 			BCSItemScan.temp.bonuses[effect] = value;
 		end
 
-		if (BCSItemScan.temp.slot) then
+		if (BCSItemScan.temp.slot and BCSItemScan.temp.slot ~= "") then
 			if (BCSItemScan.temp.details[effect]) then
 				if (BCSItemScan.temp.details[effect][BCSItemScan.temp.slot]) then
 					BCSItemScan.temp.details[effect][BCSItemScan.temp.slot] = BCSItemScan.temp.details[effect][BCSItemScan.temp.slot] + value;
@@ -218,7 +219,7 @@ function BCSItemScan:AddValue(effect, value)
 end;
 
 function BCSItemScan:ScanLine(line)
-	local tmpStr, found;
+	local tmpStr, found, _;
 	-- Check for "Equip: "
 	if (string.sub(line, 0, string.len(BCSITEMSCAN_PREFIX_EQUIP)) == BCSITEMSCAN_PREFIX_EQUIP) then
 		tmpStr = string.sub(line, string.len(BCSITEMSCAN_PREFIX_EQUIP) + 1);
@@ -250,7 +251,7 @@ end;
 
 -- Scans passive bonuses like "Set: " and "Equip: "
 function BCSItemScan:CheckPassive(line)
-	local i, p, value, found;
+	local i, p, value, found, _;
 
 	found = nil;
 	for i, p in BCSITEMSCAN_PATTERNS_PASSIVE do
@@ -270,7 +271,7 @@ end
 
 -- Scans generic bonuses like "+3 Intellect" or "Arcane Resistance +4"
 function BCSItemScan:CheckGeneric(line)
-	local value, token, pos, tmpStr, found, is_ranged;
+	local value, token, pos, tmpStr, found, is_ranged, _;
 
 	-- split line at "/" for enchants with multiple effects
 	found = false;
@@ -374,16 +375,94 @@ end
 local scanTooltip = CreateFrame("GameTooltip", "BCSItemScanTooltip", nil, "GameTooltipTemplate")
 scanTooltip:SetOwner(WorldFrame, "ANCHOR_NONE")
 
-local function ScanTooltipLines()
-	local lines = scanTooltip:NumLines()
+-- Per-slot equipped cache exposed for downstream consumers (e.g. VanillaRatingBuster)
+-- so equipped gear is scanned ONCE instead of duplicating tooltip scans per addon.
+BCSItemScan.slot_bonuses = BCSItemScan.slot_bonuses or {}
+BCSItemScan.slot_bonuses_no_enchants = BCSItemScan.slot_bonuses_no_enchants or {}
+BCSItemScan.slot_links = BCSItemScan.slot_links or {}
+BCSItemScan.slot_sets = BCSItemScan.slot_sets or {}
+BCSItemScan.active_sets = BCSItemScan.active_sets or {}
 
-	for i = 2, lines do
-		local tmpText = getglobal("BCSItemScanTooltipTextLeft" .. i)
+local function IsGreenEnchantLine(fontString, text)
+	if not fontString or not fontString.GetTextColor then
+		return false
+	end
+	local r, g, b = fontString:GetTextColor()
+	if r and g and b and r < 0.15 and g > 0.85 and b < 0.15 then
+		if string.sub(text, 1, 6) == "Equip:" or string.sub(text, 1, 4) == "Set:" or string.sub(text, 1, 4) == "Use:" then
+			return false
+		end
+		if string.find(text, "^Chance on hit:") or string.find(text, "^%(%d+%) Set:") then
+			return false
+		end
+		return true
+	end
+	return false
+end
 
-		if tmpText and tmpText:GetText() then
-			BCSItemScan:ScanLine(tmpText:GetText())
+local function IsCompareDiffHeader(text)
+	if not text then
+		return false
+	end
+	if string.find(text, "^If you replace this item") or string.find(text, "^Stat changes") then
+		return true
+	end
+	return false
+end
+
+local function ScanTooltipLinesFor(tt, prefix, opts)
+	local lines = tt:NumLines()
+	local ignoreEnchants = opts and opts.ignoreEnchants
+	local stopAtDiff = opts and opts.stopAtCompareHeader
+	local startLine = (opts and opts.startLine) or 2
+
+	for i = startLine, lines do
+		local tmpText = getglobal(prefix .. "TextLeft" .. i)
+		local text = tmpText and tmpText:GetText()
+		if text then
+			if stopAtDiff and IsCompareDiffHeader(text) then
+				break
+			end
+			if not (ignoreEnchants and IsGreenEnchantLine(tmpText, text)) then
+				BCSItemScan:ScanLine(text)
+			end
 		end
 	end
+end
+
+local function ScanTooltipLines()
+	ScanTooltipLinesFor(scanTooltip, "BCSItemScanTooltip", nil)
+end
+
+-- Stateless tooltip scan: never mutates BCSItemScan.bonuses or bonuses_details.
+-- Returns bonuses table and detected setName (or nil).
+function BCSItemScan:ScanTooltip(tt, opts)
+	if not tt or not tt.NumLines then
+		return {}, nil
+	end
+	local ttName = tt:GetName()
+	if not ttName then
+		return {}, nil
+	end
+
+	local prevTemp = BCSItemScan.temp
+	local localTemp = {
+		bonuses = {},
+		details = {},
+		sets = {},
+		set = "",
+		slot = nil,
+	}
+	BCSItemScan.temp = localTemp
+
+	local ok = pcall(ScanTooltipLinesFor, tt, ttName, opts)
+	BCSItemScan.temp = prevTemp
+
+	if not ok then
+		return {}, nil
+	end
+	local setName = (localTemp.set ~= "" and localTemp.set) or nil
+	return localTemp.bonuses, setName
 end
 
 function BCSItemScan:ScanEquipment()
@@ -394,27 +473,69 @@ function BCSItemScan:ScanEquipment()
 	BCSItemScan.temp.sets = {}
 	BCSItemScan.temp.set = ""
 
+	local slotBonuses = {}
+	local slotBonusesNoEnchants = {}
+	local slotLinks = {}
+	local slotSets = {}
+	local activeSets = {}
+
 	for i, slotname in BCSItemScan.slots do
-		local slotid = GetInventorySlotInfo(slotname .. "Slot")
+		local fullSlotName = slotname .. "Slot"
+		local slotid = GetInventorySlotInfo(fullSlotName)
+		scanTooltip:ClearLines()
 		local okHas, hasItem = pcall(scanTooltip.SetInventoryItem, scanTooltip, "player", slotid)
 
 		if okHas and hasItem then
+			local link = GetInventoryItemLink("player", slotid)
+			slotLinks[fullSlotName] = link
+
+			BCSItemScan.temp.set = ""
 			BCSItemScan.temp.slot = slotname
 			ScanTooltipLines()
 
-			if BCSItemScan.temp.set ~= "" then
-				BCSItemScan.temp.sets[BCSItemScan.temp.set] = 1
+			local setName = (BCSItemScan.temp.set ~= "" and BCSItemScan.temp.set) or nil
+			if setName then
+				BCSItemScan.temp.sets[setName] = 1
+				slotSets[fullSlotName] = setName
+				activeSets[setName] = (activeSets[setName] or 0) + 1
 			end
+
+			-- Capture per-slot bonuses (with and without green enchant lines) in the same tooltip pass
+			local perSlotWith = BCSItemScan:ScanTooltip(scanTooltip, { ignoreEnchants = false })
+			local perSlotNoEnch = BCSItemScan:ScanTooltip(scanTooltip, { ignoreEnchants = true })
+			slotBonuses[fullSlotName] = perSlotWith
+			slotBonusesNoEnchants[fullSlotName] = perSlotNoEnch
 		end
 	end
 
 	BCSItemScan.bonuses = BCSItemScan.temp.bonuses
 	BCSItemScan.bonuses_details = BCSItemScan.temp.details
+	BCSItemScan.slot_bonuses = slotBonuses
+	BCSItemScan.slot_bonuses_no_enchants = slotBonusesNoEnchants
+	BCSItemScan.slot_links = slotLinks
+	BCSItemScan.slot_sets = slotSets
+	BCSItemScan.active_sets = activeSets
+
+	if BCS and BCS.FireCallback then
+		BCS:FireCallback("ITEMSCAN_UPDATED")
+	end
+end
+
+-- Returns cached per-slot equipped bonuses, itemLink, setName, and equipped piece count for that set.
+function BCSItemScan:GetEquippedSlotStats(slotName, ignoreEnchants)
+	if not slotName then
+		return nil, nil, nil, 0
+	end
+	local bonuses = ignoreEnchants and BCSItemScan.slot_bonuses_no_enchants[slotName] or BCSItemScan.slot_bonuses[slotName]
+	local link = BCSItemScan.slot_links[slotName]
+	local setName = BCSItemScan.slot_sets[slotName]
+	local setCount = (setName and BCSItemScan.active_sets[setName]) or 0
+	return bonuses, link, setName, setCount
 end
 
 -- Scans an arbitrary item link (not necessarily equipped), e.g. for
 -- comparing an item still in a vendor or mail window. Does not touch
--- BCSItemScan.bonuses -- only returns this one item's own stats.
+-- BCSItemScan.bonuses or bonuses_details -- only returns this one item's own stats.
 function BCSItemScan:ScanItem(itemlink)
 	local okName, name = pcall(GetItemInfo, itemlink)
 
@@ -422,15 +543,14 @@ function BCSItemScan:ScanItem(itemlink)
 		return false
 	end
 
-	BCSItemScan.temp.bonuses = {}
-	BCSItemScan.temp.sets = {}
-	BCSItemScan.temp.set = ""
-	BCSItemScan.temp.slot = ""
+	scanTooltip:ClearLines()
+	local okLink = pcall(scanTooltip.SetHyperlink, scanTooltip, itemlink)
+	if not okLink then
+		return false
+	end
 
-	scanTooltip:SetHyperlink(itemlink)
-	ScanTooltipLines()
-
-	return BCSItemScan.temp.bonuses
+	local bonuses = BCSItemScan:ScanTooltip(scanTooltip, nil)
+	return bonuses
 end
 
 -- Event-driven refresh of BCSItemScan.bonuses, mirroring the debounce
@@ -442,19 +562,20 @@ local scanEventFrame = CreateFrame("Frame")
 local scanDebouncePending = false
 local scanDebounceTimer = 0
 
-scanEventFrame:RegisterEvent("PLAYER_LOGIN")
-scanEventFrame:RegisterEvent("UNIT_INVENTORY_CHANGED")
-scanEventFrame:SetScript("OnEvent", function()
-	if event == "PLAYER_LOGIN" then
-		BCSItemScan:ScanEquipment()
-	elseif event == "UNIT_INVENTORY_CHANGED" and arg1 == "player" then
-		scanDebouncePending = true
-		scanDebounceTimer = 0
+local function IsPlayerUnit(unit)
+	if unit == "player" then
+		return true
 	end
-end)
+	if unit == nil then
+		return false
+	end
+	local ok, isPlayer = pcall(UnitIsUnit, "player", unit)
+	return ok and isPlayer
+end
 
-scanEventFrame:SetScript("OnUpdate", function()
+local function ScanDebounceOnUpdate()
 	if not scanDebouncePending then
+		scanEventFrame:SetScript("OnUpdate", nil)
 		return
 	end
 
@@ -462,6 +583,29 @@ scanEventFrame:SetScript("OnUpdate", function()
 
 	if scanDebounceTimer >= 0.2 then
 		scanDebouncePending = false
+		scanEventFrame:SetScript("OnUpdate", nil)
 		BCSItemScan:ScanEquipment()
+	end
+end
+
+scanEventFrame:RegisterEvent("PLAYER_LOGIN")
+scanEventFrame:RegisterEvent("UNIT_INVENTORY_CHANGED")
+scanEventFrame:SetScript("OnEvent", function()
+	if event == "PLAYER_LOGIN" then
+		if type(GetNampowerVersion) == "function" then
+			scanEventFrame:UnregisterEvent("UNIT_INVENTORY_CHANGED")
+			scanEventFrame:RegisterEvent("UNIT_INVENTORY_CHANGED_GUID")
+		end
+		BCSItemScan:ScanEquipment()
+	elseif event == "UNIT_INVENTORY_CHANGED_GUID" then
+		if arg2 then
+			scanDebouncePending = true
+			scanDebounceTimer = 0
+			scanEventFrame:SetScript("OnUpdate", ScanDebounceOnUpdate)
+		end
+	elseif event == "UNIT_INVENTORY_CHANGED" and IsPlayerUnit(arg1) then
+		scanDebouncePending = true
+		scanDebounceTimer = 0
+		scanEventFrame:SetScript("OnUpdate", ScanDebounceOnUpdate)
 	end
 end)
