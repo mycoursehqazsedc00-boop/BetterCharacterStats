@@ -39,8 +39,9 @@
 				GameTooltip:Hide()
 			</OnLeave>
             <OnLoad>
-                getglobal(this:GetName() .. "Label"):SetFont("Interface\\AddOns\\BetterCharacterStats\\Fonts\\Myriad-Pro.ttf", 11);
-                getglobal(this:GetName() .. "StatText"):SetFont("Interface\\AddOns\\BetterCharacterStats\\Fonts\\Myriad-Pro.ttf", 11);
+                local bcsFont = (TURTLE_KR_PATCH and "Fonts\\2002.TTF") or "Interface\\AddOns\\BetterCharacterStats\\Fonts\\Myriad-Pro.ttf";
+                getglobal(this:GetName() .. "Label"):SetFont(bcsFont, 11);
+                getglobal(this:GetName() .. "StatText"):SetFont(bcsFont, 11);
             </OnLoad>
 		</Scripts>
 	</Frame>
