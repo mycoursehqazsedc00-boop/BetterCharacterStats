@@ -477,7 +477,9 @@ function BCSItemScan:ScanEquipment()
 	local slotBonusesNoEnchants = {}
 	local slotLinks = {}
 	local slotSets = {}
+	local slotSetThresholds = {}
 	local activeSets = {}
+	local setThresholdsById = {}
 
 	for i, slotname in BCSItemScan.slots do
 		local fullSlotName = slotname .. "Slot"
@@ -498,6 +500,29 @@ function BCSItemScan:ScanEquipment()
 				BCSItemScan.temp.sets[setName] = 1
 				slotSets[fullSlotName] = setName
 				activeSets[setName] = (activeSets[setName] or 0) + 1
+
+				if C_Item and C_Item.GetItemSetID and C_Item.GetItemSetInfo then
+					local okSid, setID = pcall(C_Item.GetItemSetID, { equipmentSlotIndex = slotid })
+					if okSid and setID then
+						local thresholds = setThresholdsById[setID]
+						if not thresholds then
+							thresholds = {}
+							local okInfo, setInfo = pcall(C_Item.GetItemSetInfo, setID)
+							if okInfo and setInfo and setInfo.bonuses then
+								for j = 1, table.getn(setInfo.bonuses) do
+									local b = setInfo.bonuses[j]
+									if b and b.threshold then
+										table.insert(thresholds, b.threshold)
+									end
+								end
+							end
+							setThresholdsById[setID] = thresholds
+						end
+						if table.getn(thresholds) > 0 then
+							slotSetThresholds[fullSlotName] = thresholds
+						end
+					end
+				end
 			end
 
 			-- Capture per-slot bonuses (with and without green enchant lines) in the same tooltip pass
@@ -514,6 +539,7 @@ function BCSItemScan:ScanEquipment()
 	BCSItemScan.slot_bonuses_no_enchants = slotBonusesNoEnchants
 	BCSItemScan.slot_links = slotLinks
 	BCSItemScan.slot_sets = slotSets
+	BCSItemScan.slot_set_thresholds = slotSetThresholds
 	BCSItemScan.active_sets = activeSets
 
 	if BCS and BCS.FireCallback then
@@ -521,16 +547,17 @@ function BCSItemScan:ScanEquipment()
 	end
 end
 
--- Returns cached per-slot equipped bonuses, itemLink, setName, and equipped piece count for that set.
+-- Returns cached per-slot equipped bonuses, itemLink, setName, equipped piece count, and optional threshold array (ClassicAPI).
 function BCSItemScan:GetEquippedSlotStats(slotName, ignoreEnchants)
 	if not slotName then
-		return nil, nil, nil, 0
+		return nil, nil, nil, 0, nil
 	end
 	local bonuses = ignoreEnchants and BCSItemScan.slot_bonuses_no_enchants[slotName] or BCSItemScan.slot_bonuses[slotName]
 	local link = BCSItemScan.slot_links[slotName]
 	local setName = BCSItemScan.slot_sets[slotName]
 	local setCount = (setName and BCSItemScan.active_sets[setName]) or 0
-	return bonuses, link, setName, setCount
+	local thresholds = BCSItemScan.slot_set_thresholds and BCSItemScan.slot_set_thresholds[slotName] or nil
+	return bonuses, link, setName, setCount, thresholds
 end
 
 -- Scans an arbitrary item link (not necessarily equipped), e.g. for

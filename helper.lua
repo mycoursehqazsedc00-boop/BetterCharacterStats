@@ -1500,6 +1500,12 @@ function BCS:GetSpellHitRating()
 end
 
 function BCS:GetCritChance()
+	-- Client-mod fast path (ClassicAPI): reads the engine's exact melee crit %
+	-- directly (gear, buffs, talents, forms) without scanning the spellbook.
+	if CLASSIC_API_VERSION ~= nil and type(GetCritChance) == "function" then
+		return GetCritChance() or 0
+	end
+
 	local crit = 0
 	-- Spellbook
 	for tab = 1, GetNumSpellTabs() do
@@ -1526,6 +1532,12 @@ function BCS:GetCritChance()
 end
 
 function BCS:GetRangedCritChance()
+	-- Client-mod fast path (ClassicAPI): reads the engine's exact ranged crit %
+	-- directly (gear, buffs, talents, scopes) without manual interpolation.
+	if CLASSIC_API_VERSION ~= nil and type(GetRangedCritChance) == "function" then
+		return GetRangedCritChance() or 0
+	end
+
 	-- All scanning now done by ScanAllGear/ScanAllTalents/ScanAllAuras
 	-- values from vmangos core
 	local crit = 0
